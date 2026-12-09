@@ -1386,6 +1386,45 @@ function corpNameOf_(o){
   if(a) return a.trim();
   return ((String(o.customer||"").match(CORP_RE)||[])[0]||"").trim();          // 注文者名そのものが社名のケース
 }
+// 2026-12-09 リピーター（本人指示）: 過去に買ってくれたお客様は「いつもありがとうございます・この内容で問題なければご返信ください」の文面。
+// 過去注文＝GAS rkhistory（EC受注明細DBの届け先・対応者メモ）。rk_confirm.py の build_repeat と同じ文面（兄弟・変える時は両方）。
+async function rkHistory(o){
+  if(o.mall!=="rakuten") return [];
+  const no=o.orderNo||String(o.id||"").replace(/^rakuten:/,"");
+  window._rkHistCache=window._rkHistCache||{};
+  if(window._rkHistCache[no]) return window._rkHistCache[no];
+  try{
+    const u=new URL(API_URL); u.searchParams.set("action","rkhistory"); u.searchParams.set("no",no);
+    u.searchParams.set("email",CRED.email); u.searchParams.set("pass",CRED.pass);
+    const r=await fetch(u.toString()).then(x=>x.json());
+    const h=(r&&r.ok&&r.orders)||[]; window._rkHistCache[no]=h; return h;
+  }catch(e){ return []; }
+}
+function addrKey_(zip,addr){
+  let s=String(addr||"").normalize("NFKC").replace(/\s/g,"").replace(/(丁目|番地|番|号|の|ー|−|‐|―|－)/g,"-").replace(/-+/g,"-").replace(/^-|-$/g,"");
+  return String(zip||"").replace(/\D/g,"")+"|"+s;
+}
+function pastCorp_(hist, customer){
+  for(const h of hist){ for(const ln of String(h.memo||"").split("\n")){ const m=ln.normalize("NFKC").trim().match(CORP_RE); if(m) return m[0].trim(); } }
+  const me=String(customer||"").replace(/\s/g,"");
+  for(const h of hist){ const n=String(h.sendName||"").replace(/\s/g,""); if(n && n!==me) return String(h.sendName).trim(); }
+  return "";
+}
+function repeatBody_(o, hist, total, dd, ddNote, itemsTxt, br, offAddr){
+  const head="いつもご注文いただき、誠にありがとうございます。\n（株）林材木店です。\n\n今回のご注文も、下記の内容で発送させていただく予定です。\n内容に問題がなければ、その旨だけご返信ください。\n変更がある場合は、お手数ですが変更点をお知らせください。\n\n";
+  const tail="確認ができ次第、下記注文内容で生産発送をさせていただきます。\n今後ともよろしくお願い致します。\n\n【ご注文内容】\n"+itemsTxt;
+  const ctype=o.custType||(hist.find(h=>h.custType)||{}).custType||"";
+  if(ctype==="個人"){
+    return head+"配送：西濃運輸 "+br+"支店止め\n住所："+offAddr+"\n送料："+total+"（税込み）\n\n"+(dd?("お届け日："+dd+ddNote+"\n\n"):"")+tail;
+  }
+  const corp=corpNameOf_(o)||pastCorp_(hist,o.customer);
+  const line=o.shipAddr?("〒"+(o.shipZip||"")+" "+String(o.shipAddr||"")):"";
+  const known=new Set(hist.filter(h=>h.sendAddr).map(h=>addrKey_(h.sendZip,h.sendAddr)));
+  const same=!!o.shipAddr && known.has(addrKey_(o.shipZip,o.shipAddr));
+  const dest=corp?(corp+" 様\n"+line):(line+"\n（配送先の屋号・会社名をお知らせください）");
+  const note=same?"（前回と同じお届け先です）\n":"※前回までと異なるご住所のため、念のためご確認ください。\n※配送先が現場の場合は送料+別途料金が発生します。現場卸しの場合はご連絡お願い致します。\n";
+  return head+"１.送料："+total+"(税込)\n\n２.配送先\n"+dest+"\n"+note+"\n"+(dd?("３.お届け日\n"+dd+ddNote+"\n\n"):"")+tail;
+}
 async function genConfirmMail(){
   const o=getOrder(state.drawer.id); if(!o) return;
   const f=(window._fareLast&&window._fareLast.id===o.id)?window._fareLast:null;
@@ -1407,6 +1446,20 @@ async function genConfirmMail(){
   // お届け日の指定があれば「それより前でも良いか」を聞く（rk_confirm.py と同じ文面・兄弟）
   const dd=(()=>{const m=String(o.deliveryDate||"").match(/^(\d{4})-(\d{2})-(\d{2})/); if(!m) return ""; const d=new Date(+m[1],+m[2]-1,+m[3]); return (+m[2])+"月"+(+m[3])+"日("+"日月火水木金土"[d.getDay()]+")";})();
   const ddNote="のご指定をいただいております。\nそれより前のお届けでも問題ない場合は、その旨ご記載ください。";
+  const hist=await rkHistory(o);
+  if(hist.length){
+    const ct=o.custType||(hist.find(h=>h.custType)||{}).custType||"";
+    let br="", offAddr="";
+    if(ct==="個人"){ br=String((f&&f.officeName)||o.branch||"").replace(/営業所$|支店$/,""); offAddr=(f&&f.officeAddr)||""; if(!offAddr && br) offAddr=await seinoBranchAddr(br); }
+    body=repeatBody_(o, hist, total, dd, ddNote, itemsTxt, br, offAddr);
+    const box=document.getElementById("mail-preview");
+    if(box){ box.value=wrapConfirmMail(o, body); box.style.display="block"; box.style.height="420px"; }
+    const sb=document.getElementById("mail-send"), s2=document.getElementById("mail-send2"), sn=document.getElementById("mail-send-note");
+    if(sb) sb.style.display="block"; if(s2) s2.style.display="flex"; if(sn) sn.style.display="block";
+    const last=hist[0]||{};
+    toast("🔁 リピーター（"+(hist.length+1)+"回目・前回 "+(last.orderDate||"")+" "+(last.sendAddr||"")+"）。前回の届け先・メモと見比べてからコピーしてください");
+    return;
+  }
   if(!o.custType) toast("⚠️ 個人/法人が未選択の注文です。法人向け(1〜5確認)の文面を出しています。個人様なら支店止めの文面に直してください");
   if(o.custType==="個人"){
     const br=String((f&&f.officeName)||o.branch||"").replace(/営業所$|支店$/,"");
